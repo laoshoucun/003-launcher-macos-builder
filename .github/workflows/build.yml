@@ -52,7 +52,120 @@ jobs:
           pkgbuild --component "$app" --install-location /Applications --identifier com.sz003.launcher.pkg --version "$native_version" "$pkg"
           cp "$dmg" "release-assets/003启动器-${version}-macOS-universal.dmg"
           ditto -c -k --sequesterRsrc --keepParent "$app" "release-assets/003启动器-${version}-macOS-universal.zip"
-          tar -czf "release-assets/003启动器-${version}-macOS-universal.app.tar.gz" -C "$(dirname "$app")" "$(basename "$app")"
+          # Never let BSD tar encode universal Mach-O holes as GNU.sparse:
+          # shipped updater tar0.4.44 restores those as data, breaking launch.
+          updater="release-assets/003启动器-${version}-macOS-universal.app.tar.gz"
+          python3 - "$app" "$updater" <<'PY003ARCHIVE'
+          #!/usr/bin/env python3
+          """Create a plain-file Tauri updater archive; do not encode filesystem holes.
+          
+          BSD tar may emit GNU.sparse PAX records for lipo's universal Mach-O output.
+          The shipped tar0.4.44 updater does not reconstruct that representation.
+          """
+          import argparse
+          import hashlib
+          import pathlib
+          import plistlib
+          import tarfile
+          
+          
+          def create(app: pathlib.Path, output: pathlib.Path) -> dict:
+              app = app.resolve(strict=True)
+              if not app.is_dir() or app.suffix != '.app':
+                  raise ValueError('Expected an existing .app directory')
+              plist = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+              executable = plist['CFBundleExecutable']
+              if pathlib.PurePosixPath(executable).name != executable:
+                  raise ValueError('Bundle executable must be a filename')
+              relative = pathlib.PurePosixPath(app.name, 'Contents', 'MacOS', executable).as_posix()
+              expected = app / 'Contents/MacOS' / executable
+              if not expected.is_file() or not expected.stat().st_mode & 0o111:
+                  raise ValueError('Bundle executable is absent or not executable')
+              if output.resolve().is_relative_to(app):
+                  raise ValueError('Archive must be outside the application')
+          
+              def plain_metadata(info: tarfile.TarInfo) -> tarfile.TarInfo:
+                  if info.isdev() or info.isfifo():
+                      raise ValueError('Unsupported special file in application')
+                  # gettarinfo/add reads every logical byte, including holes, into regular
+                  # records. No GNU.sparse/SCHILY sparse attributes are copied from the FS.
+                  if info.sparse or any('sparse' in key.lower() for key in info.pax_headers):
+                      raise ValueError('Sparse archive metadata is forbidden')
+                  return info
+          
+              with tarfile.open(output, 'w:gz', format=tarfile.PAX_FORMAT, dereference=False) as archive:
+                  archive.add(app, arcname=app.name, recursive=True, filter=plain_metadata)
+          
+              expected_hash = hashlib.sha256(expected.read_bytes()).hexdigest()
+              with tarfile.open(output, 'r:gz') as archive:
+                  for entry in archive:
+                      if entry.sparse or any('sparse' in key.lower() for key in entry.pax_headers):
+                          raise ValueError('Generated archive has sparse metadata')
+                  entry = archive.getmember(relative)
+                  if not entry.isfile() or not entry.mode & 0o111:
+                      raise ValueError('Archive main executable metadata invalid')
+                  actual_hash = hashlib.sha256(archive.extractfile(entry).read()).hexdigest()
+                  if actual_hash != expected_hash:
+                      raise ValueError('Archive executable bytes differ')
+              return {'version': plist['CFBundleShortVersionString'], 'executableSha256': expected_hash,
+                      'sparseMetadata': False, 'archiveBytes': output.stat().st_size}
+          
+          
+          if __name__ == '__main__':
+              import json
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('app', type=pathlib.Path)
+              parser.add_argument('output', type=pathlib.Path)
+              arguments = parser.parse_args()
+              print(json.dumps(create(arguments.app, arguments.output), ensure_ascii=False))
+          PY003ARCHIVE
+          # Verify the bytes through the same pinned Rust extraction algorithm
+          # used by shipped updaters, not just Python/system tar extraction.
+          extraction_fixture=$(mktemp -d "$RUNNER_TEMP/003-updater-gate.XXXXXX")
+          mkdir -p "$extraction_fixture/src" "$extraction_fixture/Probe.app"
+          cat > "$extraction_fixture/Cargo.toml" <<'TOML003ARCHIVE'
+          [package]
+          name="updater-extraction-fixture"
+          version="0.1.0"
+          edition="2021"
+          [dependencies]
+          flate2="=1.1.5"
+          tar="=0.4.44"
+          tempfile="=3.23.0"
+          TOML003ARCHIVE
+          cat > "$extraction_fixture/src/main.rs" <<'RS003ARCHIVE'
+          use std::{fs,io::Cursor,path::PathBuf};
+          use flate2::read::GzDecoder;
+          fn main()->Result<(),Box<dyn std::error::Error>>{
+              let args:Vec<_>=std::env::args_os().collect();
+              let archive=PathBuf::from(&args[1]);let destination=PathBuf::from(&args[2]);
+              if !destination.starts_with(std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP required")?){return Err("fixture must remain in runner temp".into())}
+              // Match tauri-plugin-updater2.10.0 macOS install_inner's non-elevated branch.
+              let backup=tempfile::Builder::new().prefix("tauri_current_app").tempdir()?;
+              let extracted=tempfile::Builder::new().prefix("tauri_updated_app").tempdir()?;
+              let bytes=fs::read(archive)?;
+              let mut input=tar::Archive::new(GzDecoder::new(Cursor::new(bytes)));
+              let mut count=0;
+              for entry in input.entries()?{
+                  let mut entry=entry?;
+                  let collected:PathBuf=entry.path()?.iter().skip(1).collect();
+                  let target=extracted.path().join(collected);
+                  if let Some(parent)=target.parent(){fs::create_dir_all(parent)?;}
+                  entry.unpack(&target)?;count+=1;
+              }
+              fs::rename(&destination,backup.path().join("current_app"))?;
+              if destination.exists(){fs::remove_dir_all(&destination)?;}
+              fs::rename(extracted.path(),&destination)?;
+              let _=std::process::Command::new("touch").arg(&destination).status();
+              println!("Extracted/replaced {count} entries using pinned updater algorithm");
+              Ok(())
+          }
+          RS003ARCHIVE
+          cargo run --quiet --manifest-path "$extraction_fixture/Cargo.toml" -- "$updater" "$extraction_fixture/Probe.app"
+          cmp "$app/Contents/Info.plist" "$extraction_fixture/Probe.app/Contents/Info.plist"
+          cmp "$app/Contents/MacOS/sz003-launcher" "$extraction_fixture/Probe.app/Contents/MacOS/sz003-launcher"
+          test -x "$extraction_fixture/Probe.app/Contents/MacOS/sz003-launcher"
+          echo 'Updater archive passed pinned Rust extraction, metadata and full executable byte checks.'
       - uses: actions/upload-artifact@v4
         with:
           name: 003-launcher-macos-universal
