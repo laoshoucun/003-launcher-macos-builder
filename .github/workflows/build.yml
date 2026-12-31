@@ -1,173 +1,63 @@
-name: Build 003 macOS
-
+name: Mac 3.21.42 package runtime acceptance
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  build:
-    # macOS 14 GitHub-hosted runners retired on 2026-11-02. Use the
-    # Intel host after a confirmed arm64 hosted-runner capacity failure; build both targets.
+  updater-regression:
     runs-on: macos-15-intel
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-python@v5
         with:
-          node-version: "20"
-      - name: Decrypt source archive
-        env:
-          SOURCE_ARCHIVE_PASSWORD: ${{ secrets.SOURCE_ARCHIVE_PASSWORD }}
-        run: |
-          node decrypt-source.mjs source.tar.gz.enc source.tar.gz
-          mkdir source
-          tar -xzf source.tar.gz -C source
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
-      - name: Add universal targets
-        run: |
-          rustup target add --toolchain stable-x86_64-apple-darwin aarch64-apple-darwin x86_64-apple-darwin
-      - name: Verify universal targets
-        run: |
-          rustup target list --installed
-          rustup target list --installed | grep -qx 'aarch64-apple-darwin'
-          rustup target list --installed | grep -qx 'x86_64-apple-darwin'
-      - name: Install dependencies
-        working-directory: source
-        run: corepack enable && pnpm install --frozen-lockfile
-      - name: Build unsigned packages
-        working-directory: source
-        run: |
-          set -euo pipefail
-          rustup override set stable-x86_64-apple-darwin
-          export RUSTUP_TOOLCHAIN=stable-x86_64-apple-darwin
-          rustup target list --installed
-          pnpm tauri build --config src-tauri/tauri.remote-package.conf.json --target universal-apple-darwin --bundles app,dmg
-          version=$(node -p "require('./package.json').productVersion || require('./package.json').version")
-          native_version=$(node -p "require('./package.json').version")
-          app=$(find src-tauri/target/universal-apple-darwin/release/bundle/macos -name '*.app' -type d | head -1)
-          dmg=$(find src-tauri/target/universal-apple-darwin/release/bundle/dmg -name '*.dmg' -type f | head -1)
-          mkdir -p release-assets
-          pkg="release-assets/003启动器-${version}-macOS-universal.pkg"
-          pkgbuild --component "$app" --install-location /Applications --identifier com.sz003.launcher.pkg --version "$native_version" "$pkg"
-          cp "$dmg" "release-assets/003启动器-${version}-macOS-universal.dmg"
-          ditto -c -k --sequesterRsrc --keepParent "$app" "release-assets/003启动器-${version}-macOS-universal.zip"
-          # Never let BSD tar encode universal Mach-O holes as GNU.sparse:
-          # shipped updater tar0.4.44 restores those as data, breaking launch.
-          updater="release-assets/003启动器-${version}-macOS-universal.app.tar.gz"
-          python3 - "$app" "$updater" <<'PY003ARCHIVE'
-          #!/usr/bin/env python3
-          """Create a plain-file Tauri updater archive; do not encode filesystem holes.
-          
-          BSD tar may emit GNU.sparse PAX records for lipo's universal Mach-O output.
-          The shipped tar0.4.44 updater does not reconstruct that representation.
-          """
-          import argparse
-          import hashlib
-          import pathlib
-          import plistlib
-          import tarfile
-          
-          
-          def create(app: pathlib.Path, output: pathlib.Path) -> dict:
-              app = app.resolve(strict=True)
-              if not app.is_dir() or app.suffix != '.app':
-                  raise ValueError('Expected an existing .app directory')
-              plist = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
-              executable = plist['CFBundleExecutable']
-              if pathlib.PurePosixPath(executable).name != executable:
-                  raise ValueError('Bundle executable must be a filename')
-              relative = pathlib.PurePosixPath(app.name, 'Contents', 'MacOS', executable).as_posix()
-              expected = app / 'Contents/MacOS' / executable
-              if not expected.is_file() or not expected.stat().st_mode & 0o111:
-                  raise ValueError('Bundle executable is absent or not executable')
-              if output.resolve().is_relative_to(app):
-                  raise ValueError('Archive must be outside the application')
-          
-              def plain_metadata(info: tarfile.TarInfo) -> tarfile.TarInfo:
-                  if info.isdev() or info.isfifo():
-                      raise ValueError('Unsupported special file in application')
-                  # gettarinfo/add reads every logical byte, including holes, into regular
-                  # records. No GNU.sparse/SCHILY sparse attributes are copied from the FS.
-                  if info.sparse or any('sparse' in key.lower() for key in info.pax_headers):
-                      raise ValueError('Sparse archive metadata is forbidden')
-                  return info
-          
-              with tarfile.open(output, 'w:gz', format=tarfile.PAX_FORMAT, dereference=False) as archive:
-                  archive.add(app, arcname=app.name, recursive=True, filter=plain_metadata)
-          
-              expected_hash = hashlib.sha256(expected.read_bytes()).hexdigest()
-              with tarfile.open(output, 'r:gz') as archive:
-                  for entry in archive:
-                      if entry.sparse or any('sparse' in key.lower() for key in entry.pax_headers):
-                          raise ValueError('Generated archive has sparse metadata')
-                  entry = archive.getmember(relative)
-                  if not entry.isfile() or not entry.mode & 0o111:
-                      raise ValueError('Archive main executable metadata invalid')
-                  actual_hash = hashlib.sha256(archive.extractfile(entry).read()).hexdigest()
-                  if actual_hash != expected_hash:
-                      raise ValueError('Archive executable bytes differ')
-              return {'version': plist['CFBundleShortVersionString'], 'executableSha256': expected_hash,
-                      'sparseMetadata': False, 'archiveBytes': output.stat().st_size}
-          
-          
-          if __name__ == '__main__':
-              import json
-              parser = argparse.ArgumentParser(description=__doc__)
-              parser.add_argument('app', type=pathlib.Path)
-              parser.add_argument('output', type=pathlib.Path)
-              arguments = parser.parse_args()
-              print(json.dumps(create(arguments.app, arguments.output), ensure_ascii=False))
-          PY003ARCHIVE
-          # Verify the bytes through the same pinned Rust extraction algorithm
-          # used by shipped updaters, not just Python/system tar extraction.
-          extraction_fixture=$(mktemp -d "$RUNNER_TEMP/003-updater-gate.XXXXXX")
-          mkdir -p "$extraction_fixture/src" "$extraction_fixture/Probe.app"
-          cat > "$extraction_fixture/Cargo.toml" <<'TOML003ARCHIVE'
-          [package]
-          name="updater-extraction-fixture"
-          version="0.1.0"
-          edition="2021"
-          [dependencies]
-          flate2="=1.1.5"
-          tar="=0.4.44"
-          tempfile="=3.23.0"
-          TOML003ARCHIVE
-          cat > "$extraction_fixture/src/main.rs" <<'RS003ARCHIVE'
-          use std::{fs,io::Cursor,path::PathBuf};
-          use flate2::read::GzDecoder;
-          fn main()->Result<(),Box<dyn std::error::Error>>{
-              let args:Vec<_>=std::env::args_os().collect();
-              let archive=PathBuf::from(&args[1]);let destination=PathBuf::from(&args[2]);
-              if !destination.starts_with(std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP required")?){return Err("fixture must remain in runner temp".into())}
-              // Match tauri-plugin-updater2.10.0 macOS install_inner's non-elevated branch.
-              let backup=tempfile::Builder::new().prefix("tauri_current_app").tempdir()?;
-              let extracted=tempfile::Builder::new().prefix("tauri_updated_app").tempdir()?;
-              let bytes=fs::read(archive)?;
-              let mut input=tar::Archive::new(GzDecoder::new(Cursor::new(bytes)));
-              let mut count=0;
-              for entry in input.entries()?{
-                  let mut entry=entry?;
-                  let collected:PathBuf=entry.path()?.iter().skip(1).collect();
-                  let target=extracted.path().join(collected);
-                  if let Some(parent)=target.parent(){fs::create_dir_all(parent)?;}
-                  entry.unpack(&target)?;count+=1;
-              }
-              fs::rename(&destination,backup.path().join("current_app"))?;
-              if destination.exists(){fs::remove_dir_all(&destination)?;}
-              fs::rename(extracted.path(),&destination)?;
-              let _=std::process::Command::new("touch").arg(&destination).status();
-              println!("Extracted/replaced {count} entries using pinned updater algorithm");
-              Ok(())
-          }
-          RS003ARCHIVE
-          cargo run --quiet --manifest-path "$extraction_fixture/Cargo.toml" -- "$updater" "$extraction_fixture/Probe.app"
-          cmp "$app/Contents/Info.plist" "$extraction_fixture/Probe.app/Contents/Info.plist"
-          cmp "$app/Contents/MacOS/sz003-launcher" "$extraction_fixture/Probe.app/Contents/MacOS/sz003-launcher"
-          test -x "$extraction_fixture/Probe.app/Contents/MacOS/sz003-launcher"
-          echo 'Updater archive passed pinned Rust extraction, metadata and full executable byte checks.'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: 003-launcher-macos-universal
-          path: source/release-assets/*
-          if-no-files-found: error
+          path: assets/new
+          run-id: 52978925023
+          github-token: ${{ github.token }}
+      - name: Prepare public-artifact-only fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assets fixture/src
+          printf '%s' 'W3BhY2thZ2VdCm5hbWU9InVwZGF0ZXItZXh0cmFjdGlvbi1maXh0dXJlIgp2ZXJzaW9uPSIwLjEuMCIKZWRpdGlvbj0iMjAyMSIKW2RlcGVuZGVuY2llc10KZmxhdGUyPSI9MS4xLjUiCnRhcj0iPTAuNC40NCIKdGVtcGZpbGU9Ij0zLjIzLjAiCg==' | base64 --decode > fixture/Cargo.toml
+          printf '%s' 'dXNlIHN0ZDo6e2ZzLGlvOjpDdXJzb3IscGF0aDo6UGF0aEJ1Zn07CnVzZSBmbGF0ZTI6OnJlYWQ6Okd6RGVjb2RlcjsKZm4gbWFpbigpLT5SZXN1bHQ8KCksQm94PGR5biBzdGQ6OmVycm9yOjpFcnJvcj4+ewogICAgbGV0IGFyZ3M6VmVjPF8+PXN0ZDo6ZW52OjphcmdzX29zKCkuY29sbGVjdCgpOwogICAgbGV0IGFyY2hpdmU9UGF0aEJ1Zjo6ZnJvbSgmYXJnc1sxXSk7bGV0IGRlc3RpbmF0aW9uPVBhdGhCdWY6OmZyb20oJmFyZ3NbMl0pOwogICAgaWYgIWRlc3RpbmF0aW9uLnN0YXJ0c193aXRoKHN0ZDo6ZW52Ojp2YXJfb3MoIlJVTk5FUl9URU1QIikub2tfb3IoIlJVTk5FUl9URU1QIHJlcXVpcmVkIik/KXtyZXR1cm4gRXJyKCJmaXh0dXJlIG11c3QgcmVtYWluIGluIHJ1bm5lciB0ZW1wIi5pbnRvKCkpfQogICAgLy8gTWF0Y2ggdGF1cmktcGx1Z2luLXVwZGF0ZXIyLjEwLjAgbWFjT1MgaW5zdGFsbF9pbm5lcidzIG5vbi1lbGV2YXRlZCBicmFuY2guCiAgICBsZXQgYmFja3VwPXRlbXBmaWxlOjpCdWlsZGVyOjpuZXcoKS5wcmVmaXgoInRhdXJpX2N1cnJlbnRfYXBwIikudGVtcGRpcigpPzsKICAgIGxldCBleHRyYWN0ZWQ9dGVtcGZpbGU6OkJ1aWxkZXI6Om5ldygpLnByZWZpeCgidGF1cmlfdXBkYXRlZF9hcHAiKS50ZW1wZGlyKCk/OwogICAgbGV0IGJ5dGVzPWZzOjpyZWFkKGFyY2hpdmUpPzsKICAgIGxldCBtdXQgaW5wdXQ9dGFyOjpBcmNoaXZlOjpuZXcoR3pEZWNvZGVyOjpuZXcoQ3Vyc29yOjpuZXcoYnl0ZXMpKSk7CiAgICBsZXQgbXV0IGNvdW50PTA7CiAgICBmb3IgZW50cnkgaW4gaW5wdXQuZW50cmllcygpP3sKICAgICAgICBsZXQgbXV0IGVudHJ5PWVudHJ5PzsKICAgICAgICBsZXQgY29sbGVjdGVkOlBhdGhCdWY9ZW50cnkucGF0aCgpPy5pdGVyKCkuc2tpcCgxKS5jb2xsZWN0KCk7CiAgICAgICAgbGV0IHRhcmdldD1leHRyYWN0ZWQucGF0aCgpLmpvaW4oY29sbGVjdGVkKTsKICAgICAgICBpZiBsZXQgU29tZShwYXJlbnQpPXRhcmdldC5wYXJlbnQoKXtmczo6Y3JlYXRlX2Rpcl9hbGwocGFyZW50KT87fQogICAgICAgIGVudHJ5LnVucGFjaygmdGFyZ2V0KT87Y291bnQrPTE7CiAgICB9CiAgICBmczo6cmVuYW1lKCZkZXN0aW5hdGlvbixiYWNrdXAucGF0aCgpLmpvaW4oImN1cnJlbnRfYXBwIikpPzsKICAgIGlmIGRlc3RpbmF0aW9uLmV4aXN0cygpe2ZzOjpyZW1vdmVfZGlyX2FsbCgmZGVzdGluYXRpb24pPzt9CiAgICBmczo6cmVuYW1lKGV4dHJhY3RlZC5wYXRoKCksJmRlc3RpbmF0aW9uKT87CiAgICBsZXQgXz1zdGQ6OnByb2Nlc3M6OkNvbW1hbmQ6Om5ldygidG91Y2giKS5hcmcoJmRlc3RpbmF0aW9uKS5zdGF0dXMoKTsKICAgIHByaW50bG4hKCJFeHRyYWN0ZWQvcmVwbGFjZWQge2NvdW50fSBlbnRyaWVzIHVzaW5nIHBpbm5lZCB1cGRhdGVyIGFsZ29yaXRobSIpOwogICAgT2soKCkpCn0K' | base64 --decode > fixture/src/main.rs
+          printf '%s' 'aW1wb3J0IHBhdGhsaWIsb3Msc3VicHJvY2Vzcyxqc29uLGhhc2hsaWIsdGFyZmlsZSxwbGlzdGxpYix0aW1lLHNpZ25hbCxzaHV0aWwKcm9vdD1wYXRobGliLlBhdGgob3MuZW52aXJvblsnUlVOTkVSX1RFTVAnXSkvJzAwMy11cGRhdGVyLXJlZ3Jlc3Npb24nCnJvb3QubWtkaXIoKTthc3NldHM9cGF0aGxpYi5QYXRoLmN3ZCgpLydhc3NldHMnCmV4cGVjdGVkPXsnNDEnOicwMzU0ZDg5ZTc4NzA0YzAwYjhkZDIzMjc5ZGVkMjY4OGVkY2NlMTAwYjlhYzk2Zjc1N2UyZGY3Y2E2MWFmM2U4J30KcmVwb3J0PXsnaG9zdCc6c3VicHJvY2Vzcy5jaGVja19vdXRwdXQoWydzd192ZXJzJ10sdGV4dD1UcnVlKSwnYXJjaGl0ZWN0dXJlJzpvcy51bmFtZSgpLm1hY2hpbmUsJ2Nhc2VzJzpbXX0KZm9yIHYgaW4gWyc0MSddOgogICAgYXJjaGl2ZT1hc3NldHMvZid7dn0udGFyLmd6JwogICAgaWYgdiBpbiBleHBlY3RlZDphc3NlcnQgaGFzaGxpYi5zaGEyNTYoYXJjaGl2ZS5yZWFkX2J5dGVzKCkpLmhleGRpZ2VzdCgpPT1leHBlY3RlZFt2XQpkZWYgcnVuKGNtZCwqKmt3KTpyZXR1cm4gc3VicHJvY2Vzcy5ydW4oY21kLGNhcHR1cmVfb3V0cHV0PVRydWUsdGV4dD1UcnVlLHRpbWVvdXQ9MzAsKiprdykKZGVmIGluc3BlY3QoYXBwKToKICAgIGV4ZT1hcHAvJ0NvbnRlbnRzL01hY09TL3N6MDAzLWxhdW5jaGVyJztwbGlzdD1wbGlzdGxpYi5sb2FkcygoYXBwLydDb250ZW50cy9JbmZvLnBsaXN0JykucmVhZF9ieXRlcygpKQogICAgcmV0dXJuIHsndmVyc2lvbic6cGxpc3RbJ0NGQnVuZGxlU2hvcnRWZXJzaW9uU3RyaW5nJ10sJ2V4ZWN1dGFibGVNb2RlJzpvY3QoZXhlLnN0YXQoKS5zdF9tb2RlJjBvNzc3KSwKICAgICAgJ3NoYTI1Nic6aGFzaGxpYi5zaGEyNTYoZXhlLnJlYWRfYnl0ZXMoKSkuaGV4ZGlnZXN0KCksJ2ZpbGUnOnJ1bihbJ2ZpbGUnLCctYicsc3RyKGV4ZSldKS5zdGRvdXQuc3RyaXAoKSwKICAgICAgJ3NpZ25hdHVyZUV4aXQnOnJ1bihbJ2NvZGVzaWduJywnLS12ZXJpZnknLCctLWRlZXAnLCctLXN0cmljdCcsc3RyKGFwcCldKS5yZXR1cm5jb2RlfQpkZWYgZW52aXJvbm1lbnQoaG9tZSk6CiAgICBob21lLm1rZGlyKCk7KGhvbWUvJ2NvZGV4JykubWtkaXIoKQogICAgcmV0dXJuIHsqKm9zLmVudmlyb24sJ0hPTUUnOnN0cihob21lKSwnQ0NfU1dJVENIX1RFU1RfSE9NRSc6c3RyKGhvbWUpLCdDT0RFWF9IT01FJzpzdHIoaG9tZS8nY29kZXgnKSwKICAgICAgICdIVFRQX1BST1hZJzonaHR0cDovLzEyNy4wLjAuMTo5JywnSFRUUFNfUFJPWFknOidodHRwOi8vMTI3LjAuMC4xOjknLCdBTExfUFJPWFknOidodHRwOi8vMTI3LjAuMC4xOjknLCdOT19QUk9YWSc6Jyd9CmRlZiBleHRyYWN0KHYscGFyZW50KToKICAgIHBhcmVudC5ta2RpcigpOwogICAgaWYgdj09JzM5JzoKICAgICAgICBzb3VyY2U9bmV4dCgoYXNzZXRzLydvbGQtZXhwYW5kZWQnKS5yZ2xvYignMDAz5ZCv5Yqo5ZmoLmFwcCcpKQogICAgICAgIHRhcmdldD1wYXJlbnQvc291cmNlLm5hbWUKICAgICAgICBzaHV0aWwuY29weXRyZWUoc291cmNlLHRhcmdldCxzeW1saW5rcz1UcnVlKQogICAgICAgIGFzc2VydCBwbGlzdGxpYi5sb2FkcygodGFyZ2V0LydDb250ZW50cy9JbmZvLnBsaXN0JykucmVhZF9ieXRlcygpKVsnQ0ZCdW5kbGVTaG9ydFZlcnNpb25TdHJpbmcnXT09JzMuMjEuMzknCiAgICAgICAgcmV0dXJuIHRhcmdldAogICAgd2l0aCB0YXJmaWxlLm9wZW4oYXNzZXRzL2Yne3Z9LnRhci5neicpYXMgdDp0LmV4dHJhY3RhbGwocGFyZW50LGZpbHRlcj0nZGF0YScpCiAgICByZXR1cm4gbmV4dChwYXJlbnQuZ2xvYignKi5hcHAnKSkKZGVmIGxhdW5jaChhcHAsZW52LGxhYmVsKToKICAgIGV4ZT1hcHAvJ0NvbnRlbnRzL01hY09TL3N6MDAzLWxhdW5jaGVyJwogICAgb3V0cHV0PXJvb3QvKGxhYmVsKycub3V0JykKICAgIHN0cmVhbT1vdXRwdXQub3BlbigndycpCiAgICB0cnk6CiAgICAgICAgcHJvYz1zdWJwcm9jZXNzLlBvcGVuKFtzdHIoZXhlKSwnLS1zaWxlbnQnXSxlbnY9ZW52LHN0ZG91dD1zdHJlYW0sc3RkZXJyPXN0cmVhbSxzdGFydF9uZXdfc2Vzc2lvbj1UcnVlKQogICAgZXhjZXB0IE9TRXJyb3IgYXMgZXJyb3I6CiAgICAgICAgc3RyZWFtLmNsb3NlKCkKICAgICAgICByZXR1cm4gTm9uZSxOb25lLHsnc3Bhd25lZCc6RmFsc2UsJ3J1bm5pbmcnOkZhbHNlLCdvc0Vycm9yJzplcnJvci5lcnJubywnbGF1bmNoZXJTdGFydHVwTG9nZ2VkJzpGYWxzZX0KICAgIGRlYWRsaW5lPXRpbWUubW9ub3RvbmljKCkrMTgKICAgIHdoaWxlIHRpbWUubW9ub3RvbmljKCk8ZGVhZGxpbmUgYW5kIHByb2MucG9sbCgpaXMgTm9uZToKICAgICAgICB0aW1lLnNsZWVwKC40KQogICAgICAgIGlmIGFueSgnc3RhcnRlZCA9PT0naW4gcC5yZWFkX3RleHQoZXJyb3JzPSdyZXBsYWNlJylmb3IgcCBpbiBwYXRobGliLlBhdGgoZW52WydIT01FJ10pLnJnbG9iKCcqLmxvZycpKTpicmVhawogICAgbG9ncz1bcC5yZWFkX3RleHQoZXJyb3JzPSdyZXBsYWNlJylmb3IgcCBpbiBwYXRobGliLlBhdGgoZW52WydIT01FJ10pLnJnbG9iKCcqLmxvZycpXQogICAgcmV0dXJuIHByb2Msc3RyZWFtLHsnc3Bhd25lZCc6VHJ1ZSwncnVubmluZyc6cHJvYy5wb2xsKClpcyBOb25lLCdleGl0Jzpwcm9jLnBvbGwoKSwKICAgICAgICAnbGF1bmNoZXJTdGFydHVwTG9nZ2VkJzphbnkoJ3N0YXJ0ZWQgPT09J2luIHMgZm9yIHMgaW4gbG9ncyl9CmRlZiBzdG9wKHByb2Msc3RyZWFtKToKICAgIGlmIHByb2MgaXMgTm9uZTpyZXR1cm4KICAgIGlmIHByb2MucG9sbCgpaXMgTm9uZToKICAgICAgICBvcy5raWxscGcocHJvYy5waWQsc2lnbmFsLlNJR1RFUk0pCiAgICAgICAgdHJ5OnByb2Mud2FpdCh0aW1lb3V0PTgpCiAgICAgICAgZXhjZXB0IHN1YnByb2Nlc3MuVGltZW91dEV4cGlyZWQ6b3Mua2lsbHBnKHByb2MucGlkLHNpZ25hbC5TSUdLSUxMKTtwcm9jLndhaXQoKQogICAgc3RyZWFtLmNsb3NlKCkKdHJ5OgogICAgc291cmNlPW5leHQoKGFzc2V0cy8nbmV3LWV4cGFuZGVkJykucmdsb2IoJzAwM+WQr+WKqOWZqC5hcHAnKSkKICAgIG1hbnVhbD1yb290LydtYW51YWwnLycwMDPlkK/liqjlmaguYXBwJwogICAgbWFudWFsLnBhcmVudC5ta2RpcigpCiAgICBzaHV0aWwuY29weXRyZWUoc291cmNlLG1hbnVhbCxzeW1saW5rcz1UcnVlKQogICAgYXNzZXJ0IGluc3BlY3QobWFudWFsKVsndmVyc2lvbiddPT0nMy4yMS40MicKICAgIGV4cGVjdGVkX2hhc2g9aW5zcGVjdChtYW51YWwpWydzaGEyNTYnXQogICAgcCxzLHJlc3VsdD1sYXVuY2gobWFudWFsLGVudmlyb25tZW50KHJvb3QvJ21hbnVhbC1ob21lJyksJ21hbnVhbDQyJykKICAgIHJlcG9ydFsnY2FzZXMnXS5hcHBlbmQoeyduYW1lJzonbWFudWFsLXBrZzQyJywnbWV0YWRhdGEnOmluc3BlY3QobWFudWFsKSwncnVudGltZSc6cmVzdWx0fSk7c3RvcChwLHMpCiAgICBhc3NlcnQgcmVzdWx0WydydW5uaW5nJ10gYW5kIHJlc3VsdFsnbGF1bmNoZXJTdGFydHVwTG9nZ2VkJ10KICAgIGluc3RhbGxlcj1wYXRobGliLlBhdGguY3dkKCkvJ2ZpeHR1cmUvdGFyZ2V0L2RlYnVnL3VwZGF0ZXItZXh0cmFjdGlvbi1maXh0dXJlJwogICAgZm9yIGRhbWFnZWQgaW4gW0ZhbHNlLFRydWVdOgogICAgICAgIGxhYmVsPSdkYW1hZ2VkNDEtdG80MicgaWYgZGFtYWdlZCBlbHNlICdydW5uaW5nMzktdG80MicKICAgICAgICBjdXJyZW50PWV4dHJhY3QoJzM5Jyxyb290L2xhYmVsKQogICAgICAgIHAscyxyZXN1bHQ9bGF1bmNoKGN1cnJlbnQsZW52aXJvbm1lbnQocm9vdC8obGFiZWwrJy1vbGQtaG9tZScpKSxsYWJlbCsnLW9sZCcpCiAgICAgICAgYXNzZXJ0IHJlc3VsdFsncnVubmluZyddIGFuZCByZXN1bHRbJ2xhdW5jaGVyU3RhcnR1cExvZ2dlZCddCiAgICAgICAgaWYgZGFtYWdlZDoKICAgICAgICAgICAgZG9uZT1ydW4oW3N0cihpbnN0YWxsZXIpLHN0cihhc3NldHMvJzQxLnRhci5neicpLHN0cihjdXJyZW50KV0pCiAgICAgICAgICAgIGFzc2VydCBkb25lLnJldHVybmNvZGU9PTAsZG9uZS5zdGRlcnIKICAgICAgICAgICAgc3RvcChwLHMpO3A9cz1Ob25lCiAgICAgICAgICAgIHBwLHNzLGJhZD1sYXVuY2goY3VycmVudCxlbnZpcm9ubWVudChyb290LyhsYWJlbCsnLWJhZC1ob21lJykpLGxhYmVsKyctYmFkJykKICAgICAgICAgICAgc3RvcChwcCxzcykKICAgICAgICAgICAgYXNzZXJ0IG5vdCBiYWRbJ3NwYXduZWQnXSBhbmQgYmFkLmdldCgnb3NFcnJvcicpPT04CiAgICAgICAgICAgIHJlcG9ydFsnY2FzZXMnXS5hcHBlbmQoeyduYW1lJzoncmVwcm9kdWNlZC1icm9rZW40MScsJ21ldGFkYXRhJzppbnNwZWN0KGN1cnJlbnQpLCdydW50aW1lJzpiYWR9KQogICAgICAgIGRvbmU9cnVuKFtzdHIoaW5zdGFsbGVyKSxzdHIobmV4dCgoYXNzZXRzLyduZXcnKS5nbG9iKCcqLmFwcC50YXIuZ3onKSkpLHN0cihjdXJyZW50KV0pCiAgICAgICAgYXNzZXJ0IGRvbmUucmV0dXJuY29kZT09MCxkb25lLnN0ZGVycgogICAgICAgIHN0b3AocCxzKQogICAgICAgIHAscyxyZXN1bHQ9bGF1bmNoKGN1cnJlbnQsZW52aXJvbm1lbnQocm9vdC8obGFiZWwrJy1uZXctaG9tZScpKSxsYWJlbCsnLW5ldycpCiAgICAgICAgbWV0YWRhdGE9aW5zcGVjdChjdXJyZW50KQogICAgICAgIHJlcG9ydFsnY2FzZXMnXS5hcHBlbmQoeyduYW1lJzpsYWJlbCwnbWV0YWRhdGEnOm1ldGFkYXRhLCdydW50aW1lJzpyZXN1bHR9KTtzdG9wKHAscykKICAgICAgICBhc3NlcnQgcmVzdWx0WydydW5uaW5nJ10gYW5kIHJlc3VsdFsnbGF1bmNoZXJTdGFydHVwTG9nZ2VkJ10KICAgICAgICBhc3NlcnQgbWV0YWRhdGFbJ3ZlcnNpb24nXT09JzMuMjEuNDInIGFuZCBtZXRhZGF0YVsnc2hhMjU2J109PWV4cGVjdGVkX2hhc2gKICAgIHJlcG9ydFsncGFja2FnZTQyQW5kQWN0dWFsVXBkYXRlclBhc3NlZCddPVRydWUKZmluYWxseToKICAgIHBhdGhsaWIuUGF0aCgncmVncmVzc2lvbi1yZXBvcnQuanNvbicpLndyaXRlX3RleHQoanNvbi5kdW1wcyhyZXBvcnQsaW5kZW50PTIpLGVuY29kaW5nPSd1dGYtOCcpCiAgICBwcmludChqc29uLmR1bXBzKHJlcG9ydCxpbmRlbnQ9MikpCmFzc2VydCByZXBvcnQuZ2V0KCdwYWNrYWdlNDJBbmRBY3R1YWxVcGRhdGVyUGFzc2VkJykK' | base64 --decode > runtime-fixture.py
+          printf '%s' 'IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiJDcmVhdGUgYSBwbGFpbi1maWxlIFRhdXJpIHVwZGF0ZXIgYXJjaGl2ZTsgZG8gbm90IGVuY29kZSBmaWxlc3lzdGVtIGhvbGVzLgoKQlNEIHRhciBtYXkgZW1pdCBHTlUuc3BhcnNlIFBBWCByZWNvcmRzIGZvciBsaXBvJ3MgdW5pdmVyc2FsIE1hY2gtTyBvdXRwdXQuClRoZSBzaGlwcGVkIHRhcjAuNC40NCB1cGRhdGVyIGRvZXMgbm90IHJlY29uc3RydWN0IHRoYXQgcmVwcmVzZW50YXRpb24uCiIiIgppbXBvcnQgYXJncGFyc2UKaW1wb3J0IGhhc2hsaWIKaW1wb3J0IHBhdGhsaWIKaW1wb3J0IHBsaXN0bGliCmltcG9ydCB0YXJmaWxlCgoKZGVmIGNyZWF0ZShhcHA6IHBhdGhsaWIuUGF0aCwgb3V0cHV0OiBwYXRobGliLlBhdGgpIC0+IGRpY3Q6CiAgICBhcHAgPSBhcHAucmVzb2x2ZShzdHJpY3Q9VHJ1ZSkKICAgIGlmIG5vdCBhcHAuaXNfZGlyKCkgb3IgYXBwLnN1ZmZpeCAhPSAnLmFwcCc6CiAgICAgICAgcmFpc2UgVmFsdWVFcnJvcignRXhwZWN0ZWQgYW4gZXhpc3RpbmcgLmFwcCBkaXJlY3RvcnknKQogICAgcGxpc3QgPSBwbGlzdGxpYi5sb2FkcygoYXBwIC8gJ0NvbnRlbnRzL0luZm8ucGxpc3QnKS5yZWFkX2J5dGVzKCkpCiAgICBleGVjdXRhYmxlID0gcGxpc3RbJ0NGQnVuZGxlRXhlY3V0YWJsZSddCiAgICBpZiBwYXRobGliLlB1cmVQb3NpeFBhdGgoZXhlY3V0YWJsZSkubmFtZSAhPSBleGVjdXRhYmxlOgogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoJ0J1bmRsZSBleGVjdXRhYmxlIG11c3QgYmUgYSBmaWxlbmFtZScpCiAgICByZWxhdGl2ZSA9IHBhdGhsaWIuUHVyZVBvc2l4UGF0aChhcHAubmFtZSwgJ0NvbnRlbnRzJywgJ01hY09TJywgZXhlY3V0YWJsZSkuYXNfcG9zaXgoKQogICAgZXhwZWN0ZWQgPSBhcHAgLyAnQ29udGVudHMvTWFjT1MnIC8gZXhlY3V0YWJsZQogICAgaWYgbm90IGV4cGVjdGVkLmlzX2ZpbGUoKSBvciBub3QgZXhwZWN0ZWQuc3RhdCgpLnN0X21vZGUgJiAwbzExMToKICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCdCdW5kbGUgZXhlY3V0YWJsZSBpcyBhYnNlbnQgb3Igbm90IGV4ZWN1dGFibGUnKQogICAgaWYgb3V0cHV0LnJlc29sdmUoKS5pc19yZWxhdGl2ZV90byhhcHApOgogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoJ0FyY2hpdmUgbXVzdCBiZSBvdXRzaWRlIHRoZSBhcHBsaWNhdGlvbicpCgogICAgZGVmIHBsYWluX21ldGFkYXRhKGluZm86IHRhcmZpbGUuVGFySW5mbykgLT4gdGFyZmlsZS5UYXJJbmZvOgogICAgICAgIGlmIGluZm8uaXNkZXYoKSBvciBpbmZvLmlzZmlmbygpOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCdVbnN1cHBvcnRlZCBzcGVjaWFsIGZpbGUgaW4gYXBwbGljYXRpb24nKQogICAgICAgICMgZ2V0dGFyaW5mby9hZGQgcmVhZHMgZXZlcnkgbG9naWNhbCBieXRlLCBpbmNsdWRpbmcgaG9sZXMsIGludG8gcmVndWxhcgogICAgICAgICMgcmVjb3Jkcy4gTm8gR05VLnNwYXJzZS9TQ0hJTFkgc3BhcnNlIGF0dHJpYnV0ZXMgYXJlIGNvcGllZCBmcm9tIHRoZSBGUy4KICAgICAgICBpZiBpbmZvLnNwYXJzZSBvciBhbnkoJ3NwYXJzZScgaW4ga2V5Lmxvd2VyKCkgZm9yIGtleSBpbiBpbmZvLnBheF9oZWFkZXJzKToKICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcignU3BhcnNlIGFyY2hpdmUgbWV0YWRhdGEgaXMgZm9yYmlkZGVuJykKICAgICAgICByZXR1cm4gaW5mbwoKICAgIHdpdGggdGFyZmlsZS5vcGVuKG91dHB1dCwgJ3c6Z3onLCBmb3JtYXQ9dGFyZmlsZS5QQVhfRk9STUFULCBkZXJlZmVyZW5jZT1GYWxzZSkgYXMgYXJjaGl2ZToKICAgICAgICBhcmNoaXZlLmFkZChhcHAsIGFyY25hbWU9YXBwLm5hbWUsIHJlY3Vyc2l2ZT1UcnVlLCBmaWx0ZXI9cGxhaW5fbWV0YWRhdGEpCgogICAgZXhwZWN0ZWRfaGFzaCA9IGhhc2hsaWIuc2hhMjU2KGV4cGVjdGVkLnJlYWRfYnl0ZXMoKSkuaGV4ZGlnZXN0KCkKICAgIHdpdGggdGFyZmlsZS5vcGVuKG91dHB1dCwgJ3I6Z3onKSBhcyBhcmNoaXZlOgogICAgICAgIGZvciBlbnRyeSBpbiBhcmNoaXZlOgogICAgICAgICAgICBpZiBlbnRyeS5zcGFyc2Ugb3IgYW55KCdzcGFyc2UnIGluIGtleS5sb3dlcigpIGZvciBrZXkgaW4gZW50cnkucGF4X2hlYWRlcnMpOgogICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcignR2VuZXJhdGVkIGFyY2hpdmUgaGFzIHNwYXJzZSBtZXRhZGF0YScpCiAgICAgICAgZW50cnkgPSBhcmNoaXZlLmdldG1lbWJlcihyZWxhdGl2ZSkKICAgICAgICBpZiBub3QgZW50cnkuaXNmaWxlKCkgb3Igbm90IGVudHJ5Lm1vZGUgJiAwbzExMToKICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcignQXJjaGl2ZSBtYWluIGV4ZWN1dGFibGUgbWV0YWRhdGEgaW52YWxpZCcpCiAgICAgICAgYWN0dWFsX2hhc2ggPSBoYXNobGliLnNoYTI1NihhcmNoaXZlLmV4dHJhY3RmaWxlKGVudHJ5KS5yZWFkKCkpLmhleGRpZ2VzdCgpCiAgICAgICAgaWYgYWN0dWFsX2hhc2ggIT0gZXhwZWN0ZWRfaGFzaDoKICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcignQXJjaGl2ZSBleGVjdXRhYmxlIGJ5dGVzIGRpZmZlcicpCiAgICByZXR1cm4geyd2ZXJzaW9uJzogcGxpc3RbJ0NGQnVuZGxlU2hvcnRWZXJzaW9uU3RyaW5nJ10sICdleGVjdXRhYmxlU2hhMjU2JzogZXhwZWN0ZWRfaGFzaCwKICAgICAgICAgICAgJ3NwYXJzZU1ldGFkYXRhJzogRmFsc2UsICdhcmNoaXZlQnl0ZXMnOiBvdXRwdXQuc3RhdCgpLnN0X3NpemV9CgoKaWYgX19uYW1lX18gPT0gJ19fbWFpbl9fJzoKICAgIGltcG9ydCBqc29uCiAgICBwYXJzZXIgPSBhcmdwYXJzZS5Bcmd1bWVudFBhcnNlcihkZXNjcmlwdGlvbj1fX2RvY19fKQogICAgcGFyc2VyLmFkZF9hcmd1bWVudCgnYXBwJywgdHlwZT1wYXRobGliLlBhdGgpCiAgICBwYXJzZXIuYWRkX2FyZ3VtZW50KCdvdXRwdXQnLCB0eXBlPXBhdGhsaWIuUGF0aCkKICAgIGFyZ3VtZW50cyA9IHBhcnNlci5wYXJzZV9hcmdzKCkKICAgIHByaW50KGpzb24uZHVtcHMoY3JlYXRlKGFyZ3VtZW50cy5hcHAsIGFyZ3VtZW50cy5vdXRwdXQpLCBlbnN1cmVfYXNjaWk9RmFsc2UpKQo=' | base64 --decode > create_macos_updater.py
+          curl --fail --location --retry 2 --max-time 180 -o assets/39.pkg https://cdn.laoshoucun.com/codex/2026/09/sz003-launcher-3.21.39-mac.pkg
+          pkgutil --expand-full assets/39.pkg assets/old-expanded
+          pkgutil --expand-full assets/new/*.pkg assets/new-expanded
+          curl --fail --location --retry 2 --max-time 180 -o assets/41.tar.gz https://cdn.laoshoucun.com/codex/2026/09/sz003-launcher-3.21.41-mac.app.tar.gz
+      - name: Verify exact accepted build artifacts
+        run: |
+          shasum -a 256 assets/new/*
+          python - <<'CHECK003'
+          import pathlib,hashlib
+          assert hashlib.sha256(pathlib.Path("assets/new/003启动器-3.21.42-macOS-universal.pkg").read_bytes()).hexdigest()=="be874038514e3ec01564cd83e620cab5d1e51c58fce43587d0d080da55b351b5"
+          assert hashlib.sha256(pathlib.Path("assets/new/003启动器-3.21.42-macOS-universal.dmg").read_bytes()).hexdigest()=="068cb84ab31b73637f1e35d9acf40d3ff64be339d389cc29a3bfd77036a115c9"
+          assert hashlib.sha256(pathlib.Path("assets/new/003启动器-3.21.42-macOS-universal.zip").read_bytes()).hexdigest()=="c43fa8f547737516ec814fd91e824eda725f50f45125b5e3860063d8a887729f"
+          assert hashlib.sha256(pathlib.Path("assets/new/003启动器-3.21.42-macOS-universal.app.tar.gz").read_bytes()).hexdigest()=="e294029a3dd8ef04accab463487d885eacea8e7c07968422d7455ae10b2045ba"
+          CHECK003
+      - name: Build pinned updater extraction fixture
+        run: cargo build --manifest-path fixture/Cargo.toml
+      - name: Exercise old-running replacement and executable startup
+        run: python runtime-fixture.py
+      - name: Record result in job summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f regression-report.json ]; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat regression-report.json >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-updater-regression
+          path: regression-report.json
+          if-no-files-found: warn
